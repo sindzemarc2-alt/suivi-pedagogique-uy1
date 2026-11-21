@@ -800,6 +800,7 @@
             deleteDoc, 
             getDocs,
             writeBatch,
+            runTransaction,
             deleteField,
             serverTimestamp 
         } from "https://www.gstatic.com/firebasejs/10.9.0/firebase-firestore.js";
@@ -2115,11 +2116,30 @@
             return group === 'group1' ? (ue?.attendance || {}) : {};
         }
 
-        async function saveStudentGroupRoster(ue, group, students) {
-            const studentGroups = { ...(ue.studentGroups || {}), [group]: sortStudentsAlphabetically(students) };
-            const saved = await updUe(activeUeId, { [`studentGroups.${group}`]: studentGroups[group] });
-            if (saved) ue.studentGroups = studentGroups;
-            return saved;
+        async function saveStudentGroupRoster(ue, group, students, mutate) {
+            // Transaction : on relit la liste À JOUR sur le serveur avant d'écrire,
+            // pour ne jamais écraser un ajout fait ailleurs avec une copie périmée.
+            const ref = doc(db, "ues_private", activeUeId);
+            try {
+                const finalList = await runTransaction(db, async (t) => {
+                    const snap = await t.get(ref);
+                    const serverList = snap.exists() ? snap.data().studentGroups?.[group] : undefined;
+                    let next = students;
+                    if (typeof mutate === 'function') {
+                        const base = Array.isArray(serverList) ? serverList : studentsForUe(ue, group);
+                        next = mutate(base);
+                    }
+                    next = sortStudentsAlphabetically(next);
+                    t.set(ref, { studentGroups: { [group]: next } }, { merge: true });
+                    return next;
+                });
+                ue.studentGroups = { ...(ue.studentGroups || {}), [group]: finalList };
+                return true;
+            } catch (e) {
+                console.error(e);
+                showToast(e.code === 'permission-denied' ? "Action refusée : vous n'avez pas les droits nécessaires." : "Échec de l'enregistrement, vérifiez votre connexion et réessayez.", "error");
+                return false;
+            }
         }
 
         function mergeStudentsByMatricule(existingStudents, importedStudents) {
@@ -2294,7 +2314,7 @@
                     const existingMatricules = new Set(existingStudents.map(student => student.matricule));
                     const mergedStudents = mergeStudentsByMatricule(existingStudents, pendingImportedStudents);
                     const addedCount = mergedStudents.filter(student => !existingMatricules.has(student.matricule)).length;
-                    const saved = await saveStudentGroupRoster(ue, pendingStudentGroup, mergedStudents);
+                    const saved = await saveStudentGroupRoster(ue, pendingStudentGroup, mergedStudents, (cur) => mergeStudentsByMatricule(cur, pendingImportedStudents));
                     if (!saved) return;
                     showToast(`${studentGroupLabel(pendingStudentGroup)} : ${mergedStudents.length} étudiant(s) au total, ${addedCount} nouveau(x).`, "success");
                     renderAttendanceTable();
@@ -2327,8 +2347,11 @@
                 document.getElementById('teacherStudentNameInput')?.value
             );
             if (!s) { showToast("Indiquez un matricule et un nom valides.", "error"); return; }
+            const clash = studentsForUe(ue).find(x => x.matricule === s.matricule);
+            if (clash && clash.name !== s.name && !confirm(`Le matricule ${s.matricule} appartient déjà à « ${clash.name} ». Le remplacer par « ${s.name} » ?`)) return;
+            if (clash && clash.name === s.name) { showToast(`${s.name} est déjà dans ${studentGroupLabel()}.`, "info"); return; }
             const list = mergeStudentsByMatricule(studentsForUe(ue), [s]);
-            if (!(await saveStudentGroupRoster(ue, activeStudentGroup, list))) return;
+            if (!(await saveStudentGroupRoster(ue, activeStudentGroup, list, (cur) => mergeStudentsByMatricule(cur, [s])))) return;
             document.getElementById('teacherStudentMatInput').value = '';
             document.getElementById('teacherStudentNameInput').value = '';
             renderAttendanceTable();
@@ -2344,7 +2367,7 @@
             if (!confirm(`Retirer ${cleanStudentName(student.name)} de ${studentGroupLabel()} ? Ses anciennes notes et présences seront conservées.`)) return;
 
             const studentList = sortStudentsAlphabetically(studentsForUe(ue).filter(item => item.matricule !== matricule));
-            const saved = await saveStudentGroupRoster(ue, activeStudentGroup, studentList);
+            const saved = await saveStudentGroupRoster(ue, activeStudentGroup, studentList, (cur) => cur.filter(item => item.matricule !== matricule));
             if (!saved) return;
             renderAttendanceTable();
             renderCcTable();
@@ -2358,7 +2381,7 @@
             if (!students.length) { showToast("La liste de cette UE est déjà vide.", "info"); return; }
             if (!confirm(`Vider ${studentGroupLabel()} (${students.length} étudiants) ? L'autre groupe, la liste du niveau et les anciennes notes/présences seront conservés.`)) return;
 
-            const saved = await saveStudentGroupRoster(ue, activeStudentGroup, []);
+            const saved = await saveStudentGroupRoster(ue, activeStudentGroup, [], () => []);
             if (!saved) return;
             renderAttendanceTable();
             renderCcTable();
