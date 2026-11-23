@@ -375,6 +375,7 @@
                                 <i data-lucide="file-text" class="w-3.5 h-3.5"></i>
                                 <span>Exporter le PDF du groupe</span>
                             </button>
+                            <button onclick="exportAttendanceExcel()" class="px-3.5 py-1.5 bg-white border border-emerald-300 hover:bg-emerald-50 text-emerald-800 rounded-lg text-xs font-semibold">Exporter Excel (présences)</button>
                             <button onclick="confirmAttendanceCall()" class="px-3.5 py-1.5 bg-sky-700 hover:bg-sky-800 text-white rounded-lg text-xs font-semibold">Confirmer et télécharger</button>
                             <button onclick="startNewAttendanceCall()" class="px-3.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold">Nouvel appel</button>
                         </div>
@@ -435,6 +436,7 @@
                                     <th class="p-3 w-12 text-center">N°</th>
                                     <th class="p-3 w-32">Matricule</th>
                                     <th class="p-3">Nom & Prénoms</th>
+                                    <th class="p-3 w-28 text-center">Présences</th>
                                     <th class="p-3 w-40 text-center">Statut d'Appel</th>
                                     <th class="p-3 w-12 text-center">Actions</th>
                                 </tr>
@@ -1719,7 +1721,7 @@
 
             const tbody = document.getElementById('attendanceTableBody');
             if (students.length === 0) {
-                tbody.innerHTML = `<tr><td colspan="5" class="p-6 text-center text-slate-400 italic">Aucun étudiant. Importez la liste ci-dessus pour faire l'appel.</td></tr>`;
+                tbody.innerHTML = `<tr><td colspan="6" class="p-6 text-center text-slate-400 italic">Aucun étudiant. Importez la liste ci-dessus pour faire l'appel.</td></tr>`;
                 document.getElementById('attendanceTotalCount').textContent = '0';
                 document.getElementById('attendancePresentCount').textContent = '0';
                 document.getElementById('attendanceAbsentCount').textContent = '0';
@@ -1733,6 +1735,7 @@
                 if (status === false) absentCount++;
             });
 
+            const attStats = attendanceStatsForUe(ue);
             const search = normalizeStudentText(document.getElementById('attendanceStudentSearch')?.value || '');
             const visibleStudents = students.filter(std => normalizeStudentText(`${std.name} ${std.matricule}`).includes(search));
             tbody.innerHTML = visibleStudents.length ? visibleStudents.map((std, idx) => {
@@ -1743,6 +1746,7 @@
                         <td class="p-3 text-center text-slate-400 font-mono">${idx + 1}</td>
                         <td class="p-3 font-mono font-bold text-slate-800">${esc(std.matricule)}</td>
                         <td class="p-3 font-semibold text-slate-900">${esc(cleanStudentName(std.name))}</td>
+                        <td class="p-3 text-center font-mono font-bold text-slate-800" title="Nombre de présences sur le nombre de séances avec appel">${attStats.counts[std.matricule] || 0} / ${attStats.sessions}</td>
                         <td class="p-3 text-center">
                             <div class="inline-flex rounded-lg shadow-sm border border-slate-200 p-0.5 bg-slate-100">
                                 <button onclick="setStudentAttendance('${esc(std.matricule)}', true)" class="px-2.5 py-1 text-xs font-bold rounded-md transition ${status === true ? 'bg-emerald-600 text-white shadow' : 'text-slate-600 hover:text-slate-900'}">
@@ -1760,7 +1764,7 @@
                         </td>
                     </tr>
                 `;
-            }).join('') : `<tr><td colspan="5" class="p-6 text-center text-slate-400 italic">Aucun étudiant ne correspond à cette recherche.</td></tr>`;
+            }).join('') : `<tr><td colspan="6" class="p-6 text-center text-slate-400 italic">Aucun étudiant ne correspond à cette recherche.</td></tr>`;
 
             document.getElementById('attendanceTotalCount').textContent = students.length;
             document.getElementById('attendancePresentCount').textContent = presentCount;
@@ -2502,6 +2506,46 @@
             XLSX.utils.book_append_sheet(wb, ws, ue.code);
             XLSX.writeFile(wb, `Notes_CC_${ue.code}_Niveau${ue.level}_${activeStudentGroup}.xlsx`);
             showToast("Fichier Excel téléchargé.", "success");
+        };
+
+        // Compteur de présences : une séance = une date où l'appel contient au moins un pointage.
+        function attendanceStatsForUe(ue, group = activeStudentGroup) {
+            const byDate = attendanceForGroup(ue, group) || {};
+            const counts = {};
+            let sessions = 0;
+            Object.keys(byDate).forEach(date => {
+                const rec = byDate[date] || {};
+                const marked = Object.keys(rec).filter(m => typeof rec[m] === 'boolean');
+                if (!marked.length) return;
+                sessions++;
+                marked.forEach(m => { if (rec[m] === true) counts[m] = (counts[m] || 0) + 1; });
+            });
+            return { sessions, counts };
+        }
+
+        window.exportAttendanceExcel = function() {
+            const ue = uesData[activeUeId];
+            if (!ue) return;
+            const students = studentsForUe(ue);
+            if (!students.length) { showToast("Aucun étudiant dans la liste.", "error"); return; }
+            const { sessions, counts } = attendanceStatsForUe(ue);
+            const safe = (v) => (typeof v === 'string' && /^[=+\-@]/.test(v)) ? "'" + v : v;
+            const rows = [
+                [`Récapitulatif des présences - ${ue.code} - ${ue.title || ''}`],
+                [`Enseignant : ${ue.teacherName || ''} | Niveau ${ue.level} | ${studentGroupLabel()} | Semestre ${ue.semester} | ${academicYear()}`],
+                [`Nombre de séances avec appel : ${sessions}`],
+                [],
+                ["N°", "Matricule", "Nom et Prénoms", "Nombre de présences", "Nombre de séances"]
+            ];
+            students.forEach((std, i) => {
+                rows.push([i + 1, safe(std.matricule), safe(cleanStudentName(std.name)), counts[std.matricule] || 0, sessions]);
+            });
+            const ws = XLSX.utils.aoa_to_sheet(rows);
+            ws['!cols'] = [{ wch: 5 }, { wch: 14 }, { wch: 36 }, { wch: 20 }, { wch: 18 }];
+            const wb = XLSX.utils.book_new();
+            XLSX.utils.book_append_sheet(wb, ws, String(ue.code).slice(0, 31));
+            XLSX.writeFile(wb, `Presences_${ue.code}_Niveau${ue.level}_${activeStudentGroup}.xlsx`);
+            showToast("Fichier Excel des présences téléchargé.", "success");
         };
 
         window.generateAttendancePdf = function(recordsOverride = null, callNumber = null, group = activeStudentGroup) {
