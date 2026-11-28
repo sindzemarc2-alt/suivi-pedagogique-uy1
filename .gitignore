@@ -1,4 +1,6 @@
 node_modules/
-functions/
-firebase.json
-.firebaserc
+functions/node_modules/
+.env
+.env.*
+*.log
+.firebase/
